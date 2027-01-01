@@ -3,18 +3,34 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Demo Ratingen – Etappe 1</title>
+<title>Demo Ratingen – Etappe 2</title>
 <link rel="stylesheet" href="https://js.arcgis.com/4.31/esri/themes/light/main.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/pannellum@2.5.6/build/pannellum.css">
 <style>
   html, body, #view { margin: 0; padding: 0; width: 100%; height: 100%; font-family: system-ui, sans-serif; }
   #status { position: absolute; left: 12px; bottom: 28px; right: 12px; max-width: 560px; background: #fff;
             border-radius: 8px; padding: 10px 14px; box-shadow: 0 2px 8px rgba(0,0,0,.25); font-size: 14px;
             white-space: pre-wrap; z-index: 2; }
+  #load { position: absolute; top: 12px; right: 12px; z-index: 2; background: #fff; border-radius: 8px;
+          padding: 9px 13px; box-shadow: 0 2px 8px rgba(0,0,0,.25); font-size: 14px; cursor: pointer; }
+  #load input { display: none; }
+  #panel { position: absolute; inset: 0; z-index: 3; background: #111; display: flex; flex-direction: column; }
+  #panel[hidden] { display: none; }
+  #media { flex: 1; min-height: 0; }
+  #media img { width: 100%; height: 100%; object-fit: contain; }
+  #bar { color: #fff; font-size: 14px; padding: 10px 12px 24px; display: flex; gap: 8px; align-items: center; }
+  #caption { flex: 1; }
+  #bar button { font: inherit; padding: 8px 12px; border: 0; border-radius: 6px; }
 </style>
 </head>
 <body>
 <div id="view"></div>
 <div id="status">Lade Kartenbibliothek …</div>
+<label id="load">Eigene Fotos laden<input id="files" type="file" accept="image/*" multiple></label>
+<div id="panel" hidden>
+  <div id="media"></div>
+  <div id="bar"><span id="caption"></span><button id="look">Auf der Karte ansehen</button><button id="close">Schließen</button></div>
+</div>
 <script>
   // Wird nur sichtbar, wenn die Bibliothek nicht geladen werden kann.
   window.addEventListener("load", function () {
@@ -24,6 +40,8 @@
     }
   });
 </script>
+<script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/lite.umd.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/pannellum@2.5.6/build/pannellum.js"></script>
 <script src="https://js.arcgis.com/4.31/"></script>
 <script>
 require([
@@ -31,8 +49,10 @@ require([
   "esri/views/SceneView",
   "esri/layers/IntegratedMeshLayer",
   "esri/geometry/Point",
-  "esri/geometry/projection"
-], function (Map, SceneView, IntegratedMeshLayer, Point, projection) {
+  "esri/geometry/projection",
+  "esri/Graphic",
+  "esri/layers/GraphicsLayer"
+], function (Map, SceneView, IntegratedMeshLayer, Point, projection, Graphic, GraphicsLayer) {
 
   const MESH_URL = "https://www.gis.nrw.de/geobasis/3D_mesh/SceneServer";
   // Ungefähre Lage des Ratinger Marktplatzes, bei Bedarf anpassen.
@@ -40,19 +60,128 @@ require([
 
   const status = document.getElementById("status");
   const say = (text) => { status.textContent = text; };
+  const el = (id) => document.getElementById(id);
+  const photos = new GraphicsLayer({ elevationInfo: { mode: "relative-to-scene" } });
+  const entries = [];
+  let view, sr, viewer, current;
+
+  // Platzhalterbild, bis echte Fotos da sind.
+  function placeholder(text, width, height) {
+    const c = document.createElement("canvas");
+    c.width = width; c.height = height;
+    const g = c.getContext("2d");
+    for (let i = 0; i < 8; i++) {
+      g.fillStyle = "hsl(" + i * 45 + ",35%,40%)";
+      g.fillRect(i * width / 8, 0, width / 8 + 1, height);
+    }
+    g.fillStyle = "#fff"; g.textAlign = "center";
+    g.font = "bold " + Math.round(height / 14) + "px system-ui, sans-serif";
+    g.fillText(text, width / 2, height / 2);
+    return c.toDataURL("image/jpeg", 0.85);
+  }
+
+  function toScene(longitude, latitude) {
+    const p = new Point({ longitude: longitude, latitude: latitude, z: 0 });
+    return sr.isWGS84 ? p : projection.project(p, sr);
+  }
+
+  // heading: Grad ab Norden im Uhrzeigersinn, oder null.
+  function addPhoto(photo) {
+    const point = toScene(photo.longitude, photo.latitude);
+    point.z = 3;
+    const id = entries.push(Object.assign({ point: point }, photo)) - 1;
+    photos.add(new Graphic({
+      geometry: point,
+      attributes: { id: id },
+      symbol: { type: "point-3d",
+        symbolLayers: [{ type: "icon", resource: { primitive: "circle" }, size: 22,
+                         material: { color: "#e8590c" }, outline: { color: "#fff", size: 3 } }],
+        verticalOffset: { screenLength: 30, maxWorldLength: 40, minWorldLength: 4 },
+        callout: { type: "line", color: "#fff", size: 1.5 } }
+    }));
+    if (photo.heading != null && sr.isWGS84 === false && !sr.isWebMercator) {
+      const rad = photo.heading * Math.PI / 180;
+      photos.add(new Graphic({
+        geometry: { type: "polyline", spatialReference: sr, paths: [[
+          [point.x, point.y, 3],
+          [point.x + Math.sin(rad) * 12, point.y + Math.cos(rad) * 12, 3]]] },
+        symbol: { type: "line-3d", symbolLayers: [{ type: "line", size: 4, material: { color: "#e8590c" },
+                  marker: { type: "style", style: "arrow", placement: "end" } }] }
+      }));
+    }
+    return point;
+  }
+
+  function closePanel() {
+    if (viewer) { viewer.destroy(); viewer = null; }
+    el("media").textContent = "";
+    el("panel").hidden = true;
+  }
+
+  function openPhoto(entry) {
+    closePanel();
+    current = entry;
+    el("panel").hidden = false;
+    el("caption").textContent = entry.name +
+      (entry.heading != null ? " · Blickrichtung " + Math.round(entry.heading) + "°" : " · ohne Blickrichtung");
+    if (entry.panorama) {
+      viewer = pannellum.viewer("media", { type: "equirectangular", panorama: entry.url, autoLoad: true });
+    } else {
+      const img = new Image();
+      img.alt = entry.name;
+      img.onerror = () => { el("caption").textContent = "Dieser Browser kann das Bildformat nicht anzeigen."; };
+      img.src = entry.url;
+      el("media").appendChild(img);
+    }
+  }
+
+  el("close").onclick = closePanel;
+  el("look").onclick = () => {
+    closePanel();
+    const goal = { target: current.point, scale: 600, tilt: 75 };
+    if (current.heading != null) goal.heading = current.heading;
+    view.goTo(goal);
+  };
+
+  const isPanorama = (url) => new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(Math.abs(img.width / img.height - 2) < 0.02);
+    img.onerror = () => resolve(false);
+    img.src = url;
+  });
+
+  // Die Fotos bleiben im Browser, nichts wird hochgeladen.
+  el("files").onchange = async (event) => {
+    if (!view) { say("Bitte warten, bis die Karte geladen ist."); return; }
+    let added = 0, skipped = 0, last;
+    for (const file of event.target.files) {
+      let data = null;
+      try { data = await exifr.parse(file, { tiff: true, exif: true, gps: true }); } catch (e) { console.warn(e); }
+      if (!data || !Number.isFinite(data.latitude) || !Number.isFinite(data.longitude)) { skipped++; continue; }
+      const url = URL.createObjectURL(file);
+      last = addPhoto({ name: file.name, url: url, panorama: await isPanorama(url),
+                        latitude: data.latitude, longitude: data.longitude,
+                        heading: Number.isFinite(data.GPSImgDirection) ? data.GPSImgDirection : null });
+      added++;
+    }
+    event.target.value = "";
+    say(added + " Foto(s) auf der Karte." +
+        (skipped ? " " + skipped + " ohne Standortdaten übersprungen." : ""));
+    if (last) view.goTo({ target: last, scale: 900, tilt: 60 });
+  };
 
   async function start() {
     say("Verbinde mit dem 3D-Mesh von Geobasis NRW …");
     const mesh = new IntegratedMeshLayer({ url: MESH_URL, copyright: "Geobasis NRW" });
     await mesh.load();
 
-    const sr = mesh.spatialReference;
+    sr = mesh.spatialReference;
     // Weltkugel nur bei WGS84 oder Web Mercator, sonst lokale Szene (z. B. UTM 32).
     const global = sr.isWGS84 || sr.isWebMercator;
 
-    const view = new SceneView({
+    view = new SceneView({
       container: "view",
-      map: new Map({ layers: [mesh] }),
+      map: new Map({ layers: [mesh, photos] }),
       viewingMode: global ? "global" : "local",
       spatialReference: sr
     });
@@ -65,8 +194,23 @@ require([
     }
     await view.goTo({ target: target, scale: 2500, tilt: 60 }, { animate: false });
 
-    say("3D-Mesh geladen (Koordinatensystem " + sr.wkid + "). Die Kacheln werden nach und nach schärfer.\n" +
-        "Ziehen: verschieben · rechte Maustaste: drehen · Mausrad: zoomen");
+    addPhoto({ name: "Platzhalter 1", url: placeholder("Platzhalterfoto 1", 1200, 900),
+               longitude: MARKT.longitude, latitude: MARKT.latitude, heading: 20 });
+    addPhoto({ name: "Platzhalter 2", url: placeholder("Platzhalterfoto 2", 900, 1200),
+               longitude: MARKT.longitude + 0.0006, latitude: MARKT.latitude + 0.0002, heading: 260 });
+    addPhoto({ name: "Platzhalter 360°", url: placeholder("360°-Platzhalter", 2048, 1024), panorama: true,
+               longitude: MARKT.longitude - 0.0005, latitude: MARKT.latitude - 0.0002, heading: null });
+
+    view.on("click", async (event) => {
+      const hit = await view.hitTest(event, { include: [photos] });
+      const found = hit.results.find((r) => r.graphic && r.graphic.attributes);
+      if (found) openPhoto(entries[found.graphic.attributes.id]);
+    });
+
+    const touch = window.matchMedia("(pointer: coarse)").matches;
+    say("3D-Mesh geladen. Tippe auf einen orangen Punkt, um das Foto zu sehen.\n" + (touch
+        ? "Ein Finger: verschieben · zwei Finger: zoomen und drehen"
+        : "Ziehen: verschieben · rechte Maustaste: drehen · Mausrad: zoomen"));
   }
 
   start().catch((error) => {
