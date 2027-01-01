@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Demo Ratingen – Etappe 1</title>
+<link rel="stylesheet" href="https://js.arcgis.com/4.31/esri/themes/light/main.css">
+<style>
+  html, body, #view { margin: 0; padding: 0; width: 100%; height: 100%; font-family: system-ui, sans-serif; }
+  #status { position: absolute; left: 12px; bottom: 28px; right: 12px; max-width: 560px; background: #fff;
+            border-radius: 8px; padding: 10px 14px; box-shadow: 0 2px 8px rgba(0,0,0,.25); font-size: 14px;
+            white-space: pre-wrap; z-index: 2; }
+</style>
+</head>
+<body>
+<div id="view"></div>
+<div id="status">Lade Kartenbibliothek …</div>
+<script>
+  // Wird nur sichtbar, wenn die Bibliothek nicht geladen werden kann.
+  window.addEventListener("load", function () {
+    if (!window.require) {
+      document.getElementById("status").textContent =
+        "Die ArcGIS-Bibliothek konnte nicht geladen werden. Die Vorschau in der Chat-App blockiert sie: Datei herunterladen und am PC in Chrome, Edge oder Firefox öffnen.";
+    }
+  });
+</script>
+<script src="https://js.arcgis.com/4.31/"></script>
+<script>
+require([
+  "esri/Map",
+  "esri/views/SceneView",
+  "esri/layers/IntegratedMeshLayer",
+  "esri/geometry/Point",
+  "esri/geometry/projection"
+], function (Map, SceneView, IntegratedMeshLayer, Point, projection) {
+
+  const MESH_URL = "https://www.gis.nrw.de/geobasis/3D_mesh/SceneServer";
+  // Ungefähre Lage des Ratinger Marktplatzes, bei Bedarf anpassen.
+  const MARKT = { longitude: 6.849, latitude: 51.297 };
+
+  const status = document.getElementById("status");
+  const say = (text) => { status.textContent = text; };
+
+  async function start() {
+    say("Verbinde mit dem 3D-Mesh von Geobasis NRW …");
+    const mesh = new IntegratedMeshLayer({ url: MESH_URL, copyright: "Geobasis NRW" });
+    await mesh.load();
+
+    const sr = mesh.spatialReference;
+    // Weltkugel nur bei WGS84 oder Web Mercator, sonst lokale Szene (z. B. UTM 32).
+    const global = sr.isWGS84 || sr.isWebMercator;
+
+    const view = new SceneView({
+      container: "view",
+      map: new Map({ layers: [mesh] }),
+      viewingMode: global ? "global" : "local",
+      spatialReference: sr
+    });
+    await view.when();
+
+    let target = new Point({ longitude: MARKT.longitude, latitude: MARKT.latitude, z: 60 });
+    if (!sr.isWGS84) {
+      await projection.load();
+      target = projection.project(target, sr);
+    }
+    await view.goTo({ target: target, scale: 2500, tilt: 60 }, { animate: false });
+
+    say("3D-Mesh geladen (Koordinatensystem " + sr.wkid + "). Die Kacheln werden nach und nach schärfer.\n" +
+        "Ziehen: verschieben · rechte Maustaste: drehen · Mausrad: zoomen");
+  }
+
+  start().catch((error) => {
+    say("Fehler: " + (error && error.message ? error.message : error) +
+        "\nBitte diesen Text kopieren und mir schicken.");
+    console.error(error);
+  });
+});
+</script>
+</body>
+</html>
