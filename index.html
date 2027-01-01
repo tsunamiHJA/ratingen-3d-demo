@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Demo Ratingen – Etappe 2</title>
+<title>Demo Ratingen – Etappe 3</title>
 <link rel="stylesheet" href="https://js.arcgis.com/4.31/esri/themes/light/main.css">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/pannellum@2.5.6/build/pannellum.css">
 <style>
@@ -11,9 +11,11 @@
   #status { position: absolute; left: 12px; bottom: 28px; right: 12px; max-width: 560px; background: #fff;
             border-radius: 8px; padding: 10px 14px; box-shadow: 0 2px 8px rgba(0,0,0,.25); font-size: 14px;
             white-space: pre-wrap; z-index: 2; }
-  #load { position: absolute; top: 12px; right: 12px; z-index: 2; background: #fff; border-radius: 8px;
-          padding: 9px 13px; box-shadow: 0 2px 8px rgba(0,0,0,.25); font-size: 14px; cursor: pointer; }
-  #load input { display: none; }
+  #tools { position: absolute; top: 12px; right: 12px; z-index: 2; display: flex; flex-direction: column; gap: 8px; }
+  #tools > * { background: #fff; color: #000; border: 0; border-radius: 8px; padding: 9px 13px; text-align: center;
+               box-shadow: 0 2px 8px rgba(0,0,0,.25); font: 14px system-ui, sans-serif; cursor: pointer; }
+  #tools input { display: none; }
+  #tools button:disabled { color: #999; }
   #panel { position: absolute; inset: 0; z-index: 3; background: #111; display: flex; flex-direction: column; }
   #panel[hidden] { display: none; }
   #media { flex: 1; min-height: 0; }
@@ -26,7 +28,12 @@
 <body>
 <div id="view"></div>
 <div id="status">Lade Kartenbibliothek …</div>
-<label id="load">Eigene Fotos laden<input id="files" type="file" accept="image/*" multiple></label>
+<div id="tools">
+  <label>Eigene Fotos laden<input id="files" type="file" accept="image/*" multiple></label>
+  <label>Eigenes Modell (.glb)<input id="model" type="file" accept=".glb,model/gltf-binary"></label>
+  <button id="select">Ausschnitt wählen</button>
+  <button id="save" disabled>Als glTF speichern</button>
+</div>
 <div id="panel" hidden>
   <div id="media"></div>
   <div id="bar"><span id="caption"></span><button id="look">Auf der Karte ansehen</button><button id="close">Schließen</button></div>
@@ -64,6 +71,151 @@ require([
   const photos = new GraphicsLayer({ elevationInfo: { mode: "relative-to-scene" } });
   const entries = [];
   let view, sr, viewer, current;
+
+  // ---- Eigene Modelle und Export ----
+  const models = new GraphicsLayer({ elevationInfo: { mode: "relative-to-scene" } });
+  const area = new GraphicsLayer({ elevationInfo: { mode: "on-the-ground" } });
+  const placed = [];          // { scene, x, y, graphic }
+  let pending = null;         // geladenes Modell, das noch platziert werden muss
+  let corners = null;         // null = keine Auswahl aktiv, sonst angetippte Ecken
+  let selection = null;       // { xmin, xmax, ymin, ymax } in Metern (UTM 32)
+  let three;
+
+  async function loadThree() {
+    if (!three) {
+      const base = "https://cdn.jsdelivr.net/npm/three@0.160.0";
+      const [core, loader, exporter] = await Promise.all([
+        import(base + "/+esm"),
+        import(base + "/examples/jsm/loaders/GLTFLoader.js/+esm"),
+        import(base + "/examples/jsm/exporters/GLTFExporter.js/+esm")
+      ]);
+      three = { T: core, Loader: loader.GLTFLoader, Exporter: exporter.GLTFExporter };
+    }
+    return three;
+  }
+
+  const toGlb = (scene) => new Promise((resolve, reject) =>
+    new three.Exporter().parse(scene, resolve, reject, { binary: true }));
+
+  const parseGlb = (buffer) => new Promise((resolve, reject) =>
+    new three.Loader().parse(buffer, "", (gltf) => resolve(gltf.scene), reject));
+
+  // Testmodell: ein 8 x 6 x 8 m grosser Quader mit Dach.
+  function testModel() {
+    const T = three.T;
+    const scene = new T.Scene();
+    const house = new T.Mesh(new T.BoxGeometry(8, 6, 8, 4, 2, 4), new T.MeshStandardMaterial({ color: "#1971c2" }));
+    house.position.y = 3;
+    const roof = new T.Mesh(new T.ConeGeometry(6, 3, 4), new T.MeshStandardMaterial({ color: "#e8590c" }));
+    roof.position.y = 7.5;
+    roof.rotation.y = Math.PI / 4;
+    scene.add(house, roof);
+    return scene;
+  }
+
+  async function place(scene, point) {
+    const url = URL.createObjectURL(new Blob([await toGlb(scene)], { type: "model/gltf-binary" }));
+    const graphic = new Graphic({
+      geometry: { type: "point", x: point.x, y: point.y, z: 0, spatialReference: sr },
+      symbol: { type: "point-3d", symbolLayers: [{ type: "object", resource: { href: url }, anchor: "origin" }] }
+    });
+    models.add(graphic);
+    placed.push({ scene: scene, x: point.x, y: point.y, graphic: graphic });
+  }
+
+  // Behält alle Dreiecke, deren Schwerpunkt im Ausschnitt liegt. Ursprung = Mitte des Ausschnitts.
+  function crop(box) {
+    const T = three.T;
+    const cx = (box.xmin + box.xmax) / 2, cy = (box.ymin + box.ymax) / 2;
+    const result = new T.Scene();
+    result.userData = { crs: "EPSG:25832", originEast: cx, originNorth: cy, axes: "x=Ost, y=oben, -z=Nord" };
+    for (const model of placed) {
+      model.scene.updateMatrixWorld(true);
+      model.scene.traverse((node) => {
+        if (!node.isMesh) return;
+        // glTF: x = Ost, -z = Nord
+        const source = node.geometry.index ? node.geometry.toNonIndexed() : node.geometry.clone();
+        source.applyMatrix4(node.matrixWorld);
+        source.translate(model.x - cx, 0, -(model.y - cy));
+        const pos = source.getAttribute("position");
+        const keep = [];
+        for (let i = 0; i + 2 < pos.count; i += 3) {
+          const e = cx + (pos.getX(i) + pos.getX(i + 1) + pos.getX(i + 2)) / 3;
+          const n = cy - (pos.getZ(i) + pos.getZ(i + 1) + pos.getZ(i + 2)) / 3;
+          if (e >= box.xmin && e <= box.xmax && n >= box.ymin && n <= box.ymax) keep.push(i, i + 1, i + 2);
+        }
+        if (!keep.length) return;
+        const geometry = new T.BufferGeometry();
+        for (const name in source.attributes) {
+          const a = source.attributes[name];
+          const data = new a.array.constructor(keep.length * a.itemSize);
+          keep.forEach((from, to) => {
+            for (let k = 0; k < a.itemSize; k++) {
+              data[to * a.itemSize + k] = a.isInterleavedBufferAttribute
+                ? a.data.array[from * a.data.stride + a.offset + k]
+                : a.array[from * a.itemSize + k];
+            }
+          });
+          geometry.setAttribute(name, new T.BufferAttribute(data, a.itemSize, a.normalized));
+        }
+        result.add(new T.Mesh(geometry, node.material));
+      });
+    }
+    return result;
+  }
+
+  function tapCorner(point) {
+    corners.push(point);
+    if (corners.length < 2) { say("Jetzt die gegenüberliegende Ecke antippen."); return; }
+    const [a, b] = corners;
+    corners = null;
+    selection = { xmin: Math.min(a.x, b.x), xmax: Math.max(a.x, b.x), ymin: Math.min(a.y, b.y), ymax: Math.max(a.y, b.y) };
+    const s = selection;
+    area.removeAll();
+    area.add(new Graphic({
+      geometry: { type: "polygon", spatialReference: sr,
+        rings: [[[s.xmin, s.ymin], [s.xmin, s.ymax], [s.xmax, s.ymax], [s.xmax, s.ymin], [s.xmin, s.ymin]]] },
+      symbol: { type: "simple-fill", color: [232, 89, 12, 0.25], outline: { color: "#e8590c", width: 3 } }
+    }));
+    el("save").disabled = false;
+    say("Ausschnitt: " + Math.round(s.xmax - s.xmin) + " × " + Math.round(s.ymax - s.ymin) +
+        " m. Gespeichert wird nur dein Modell darin, nicht das NRW-Mesh.");
+  }
+
+  el("select").onclick = () => {
+    if (!view) return;
+    corners = []; selection = null; area.removeAll(); el("save").disabled = true;
+    say("Erste Ecke des Ausschnitts antippen.");
+  };
+
+  el("save").onclick = async () => {
+    try {
+      await loadThree();
+      const part = crop(selection);
+      if (!part.children.length) { say("Im Ausschnitt liegt nichts von deinem Modell."); return; }
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([await toGlb(part)], { type: "model/gltf-binary" }));
+      link.download = "ratingen-ausschnitt.glb";
+      link.click();
+      say("ratingen-ausschnitt.glb erstellt.");
+    } catch (error) {
+      say("Export fehlgeschlagen: " + (error && error.message ? error.message : error));
+    }
+  };
+
+  el("model").onchange = async (event) => {
+    const file = event.target.files[0];
+    event.target.value = "";
+    if (!file) return;
+    if (!view) { say("Bitte warten, bis die Karte geladen ist."); return; }
+    try {
+      await loadThree();
+      pending = await parseGlb(await file.arrayBuffer());
+      say("Modell geladen. Tippe auf die Stelle, an der es stehen soll.");
+    } catch (error) {
+      say("Das Modell konnte nicht gelesen werden: " + (error && error.message ? error.message : error));
+    }
+  };
 
   // Platzhalterbild, bis echte Fotos da sind.
   function placeholder(text, width, height) {
@@ -181,7 +333,7 @@ require([
 
     view = new SceneView({
       container: "view",
-      map: new Map({ layers: [mesh, photos] }),
+      map: new Map({ layers: [mesh, models, area, photos] }),
       viewingMode: global ? "global" : "local",
       spatialReference: sr
     });
@@ -202,10 +354,24 @@ require([
                longitude: MARKT.longitude - 0.0001, latitude: MARKT.latitude - 0.0001, heading: null });
 
     view.on("click", async (event) => {
+      if (event.mapPoint && corners) { tapCorner(event.mapPoint); return; }
+      if (event.mapPoint && pending) {
+        const scene = pending;
+        pending = null;
+        // das eigene Modell ersetzt den Testkörper
+        models.removeAll(); placed.length = 0;
+        await place(scene, event.mapPoint);
+        say("Modell platziert. Mit «Ausschnitt wählen» kannst du es exportieren.");
+        return;
+      }
       const hit = await view.hitTest(event, { include: [photos] });
       const found = hit.results.find((r) => r.graphic && r.graphic.attributes);
       if (found) openPhoto(entries[found.graphic.attributes.id]);
     });
+
+    loadThree()
+      .then(() => place(testModel(), toScene(MARKT.longitude, MARKT.latitude)))
+      .catch((error) => { console.error(error); say("Export-Bibliothek nicht geladen: " + error.message); });
 
     const touch = window.matchMedia("(pointer: coarse)").matches;
     say("3D-Mesh geladen. Tippe auf einen orangen Punkt, um das Foto zu sehen.\n" + (touch
