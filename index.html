@@ -56,7 +56,7 @@ require([
 
   const MESH_URL = "https://www.gis.nrw.de/geobasis/3D_mesh/SceneServer";
   // Ungefähre Lage des Ratinger Marktplatzes, bei Bedarf anpassen.
-  const MARKT = { longitude: 6.849, latitude: 51.297 };
+  const MARKT = { longitude: 6.8495, latitude: 51.2972 };
 
   const status = document.getElementById("status");
   const say = (text) => { status.textContent = text; };
@@ -192,14 +192,14 @@ require([
       await projection.load();
       target = projection.project(target, sr);
     }
-    await view.goTo({ target: target, scale: 2500, tilt: 60 }, { animate: false });
+    await view.goTo({ target: target, scale: 1200, tilt: 60 }, { animate: false });
 
     addPhoto({ name: "Platzhalter 1", url: placeholder("Platzhalterfoto 1", 1200, 900),
-               longitude: MARKT.longitude, latitude: MARKT.latitude, heading: 20 });
+               longitude: MARKT.longitude - 0.0002, latitude: MARKT.latitude + 0.0001, heading: 20 });
     addPhoto({ name: "Platzhalter 2", url: placeholder("Platzhalterfoto 2", 900, 1200),
-               longitude: MARKT.longitude + 0.0006, latitude: MARKT.latitude + 0.0002, heading: 260 });
+               longitude: MARKT.longitude + 0.0001, latitude: MARKT.latitude, heading: 260 });
     addPhoto({ name: "Platzhalter 360°", url: placeholder("360°-Platzhalter", 2048, 1024), panorama: true,
-               longitude: MARKT.longitude - 0.0005, latitude: MARKT.latitude - 0.0002, heading: null });
+               longitude: MARKT.longitude - 0.0001, latitude: MARKT.latitude - 0.0001, heading: null });
 
     view.on("click", async (event) => {
       const hit = await view.hitTest(event, { include: [photos] });
